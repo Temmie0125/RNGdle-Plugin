@@ -58,6 +58,14 @@ function formatCountdown (ms) {
   return h > 0 ? `${h} 小时 ${m} 分钟` : m > 0 ? `${m} 分钟 ${s} 秒` : `${s} 秒`
 }
 
+/** 过滤无效昵称：空值、与uid相同、官Bot复合ID(botQQ:OpenID)样式都不算昵称 */
+function pickName (n, uid = '') {
+  if (!n) return ''
+  n = String(n).trim()
+  if (!n || n === String(uid) || /^\d+:[0-9A-F]{16,}$/i.test(n)) return ''
+  return n
+}
+
 function getUser (uid, name = '') {
   let u = db.users[uid]
   if (!u) {
@@ -75,29 +83,53 @@ function getUser (uid, name = '') {
   return u
 }
 
+/** 每日可抽次数配置（1~20） */
+function dailyRollLimit () {
+  return Math.max(1, Math.min(20, parseInt(getConfig().dailyRolls) || 1))
+}
+
+/** 存量用户补记历史最低：未记录过最低值的用户从最近一次抽取开始统计，返回是否发生补记 */
+function ensureWorst (u) {
+  if (u.rolls > 0 && !u.worst && u.lastNumber != null) {
+    const last = composeResult(u.lastNumber)
+    u.worst = { number: u.lastNumber, ep: last.totalScore, date: u.lastDate || todayKey() }
+    return true
+  }
+  return false
+}
+
 function recordRoll (uid, name, result) {
   const u = getUser(uid, name)
   const day = todayKey()
   u.rolls += 1
   u.lifetimeEP += result.totalScore
+  // 每日已抽次数按天重置（多次抽取全部计入统计）
+  if (u.lastDate !== day) u.todayRolls = 0
+  u.todayRolls = (u.todayRolls || 0) + 1
   u.lastDate = day
   u.lastNumber = result.number
   for (const b of result.badges) u.badges[b.id] = (u.badges[b.id] || 0) + 1
+  ensureWorst(u)
   if (!u.best || result.totalScore > u.best.ep) {
     u.best = { number: result.number, ep: result.totalScore, date: day }
+  }
+  if (!u.worst || result.totalScore < u.worst.ep) {
+    u.worst = { number: result.number, ep: result.totalScore, date: day }
   }
   const daily = db.daily[day] = db.daily[day] || { count: 0, best: null, players: {} }
   daily.count += 1
   if (!daily.best || result.totalScore > daily.best.ep) {
     daily.best = { uid: String(uid), name: u.name, number: result.number, ep: result.totalScore }
   }
-  // 每日玩家数据（用于日榜）
+  // 每日玩家数据（用于日榜）：多次抽取取最高EP的一次计入排行
   daily.players = daily.players || {}
-  const p = daily.players[uid] = daily.players[uid] || { name: u.name, rolls: 0, ep: 0 }
+  const p = daily.players[uid] = daily.players[uid] || { name: u.name, rolls: 0, ep: -1, number: null }
   p.name = u.name
   p.rolls += 1
-  p.ep += result.totalScore
-  p.number = result.number
+  if (result.totalScore > p.ep) {
+    p.ep = result.totalScore
+    p.number = result.number
+  }
   pruneDaily()
   saveDb()
   return u
@@ -206,6 +238,8 @@ async function renderResult (result, user, extra = {}) {
     rolls: user.rolls,
     countdown: extra.countdown || '',
     todayCount: extra.todayCount || 0,
+    remaining: extra.remaining ?? 0,
+    dailyRolls: extra.dailyRolls || 1,
     maxRoll: fmtNum(MAX_ROLL),
     isReroll: !!extra.isReroll,
   })
@@ -261,15 +295,63 @@ export class rngdle extends plugin {
     return true
   }
 
+  /** 群聊回复开头@触发者：按钮回调触发的场景下，群里看不出结果是谁掷的 */
+  async replyWithAt (content) {
+    const msg = Array.isArray(content) ? content : [content]
+    if (this.e.isGroup) {
+      return this.e.reply([segment.at(this.e.user_id), ...msg])
+    }
+    return this.e.reply(msg)
+  }
+
+  /** 解析昵称：sender → 群成员缓存(gml) → 适配器用户资料缓存(users) → 官Bot群成员API兜底 */
+  async resolveName (uid = this.e?.user_id, e = this.e) {
+    if (!uid) return ''
+    let name = pickName(e?.sender?.card, uid) || pickName(e?.sender?.nickname, uid) ||
+      pickName(e?.member?.card, uid) || pickName(e?.member?.nickname, uid)
+    const bot = Bot[e?.self_id]
+    if (!name && bot?.gml?.get?.(e?.group_id)) {
+      const m = bot.gml.get(e.group_id).get(uid)
+      name = pickName(m?.card, uid) || pickName(m?.nickname, uid)
+    }
+    if (!name && bot?.users) {
+      const u = bot.users.get(uid)
+      name = pickName(u?.card, uid) || pickName(u?.nickname, uid)
+    }
+    if (!name && bot?.sdk?.getGroupMemberInfo && String(uid).includes(':')) {
+      // 官Bot复合ID且各处缓存均无昵称：拉群成员API，结果回写users缓存供后续免API查询
+      const group_id = String(e?.group_id || '').split(':').pop()
+      const openid = String(uid).slice(String(uid).indexOf(':') + 1)
+      if (group_id && openid) {
+        try {
+          const info = await bot.sdk.getGroupMemberInfo(group_id, openid)
+          name = pickName(info?.nickname, uid)
+          if (name) {
+            await bot.users?.set(uid, { ...(bot.users?.get(uid) || {}), nickname: name, card: name, user_id: uid })
+          }
+        } catch {}
+      }
+    }
+    return name
+  }
+
   async roll () {
     const uid = this.e.user_id
-    const name = this.e.sender?.card || this.e.sender?.nickname || ''
+    const name = await this.resolveName(uid)
     const day = todayKey()
     const u = getUser(uid, name)
-    if (u.lastDate === day) {
+    const limit = dailyRollLimit()
+    const used = u.lastDate === day ? (u.todayRolls || 0) : 0
+    if (used >= limit) {
       const last = u.lastNumber != null ? composeResult(u.lastNumber) : null
-      await this.e.reply(
-        `今天已经掷过啦～你的数字是 ${u.lastNumber}（${fmtNum(last ? last.totalScore : 0)} EP）\n` +
+      // 多次抽取时提示今日单次最高成绩
+      const p = db.daily[day]?.players?.[uid]
+      const bestLine = limit > 1 && p && p.ep >= 0
+        ? `今日最佳：${p.number}（${fmtNum(p.ep)} EP，共掷 ${p.rolls} 次）\n`
+        : ''
+      await this.replyWithAt(
+        `今天的机会已经用完啦～你的数字是 ${u.lastNumber}（${fmtNum(last ? last.totalScore : 0)} EP）\n` +
+        bestLine +
         `距离明日重置还有 ${formatCountdown(msUntilMidnight())}，明天再来吧！`,
       )
       return true
@@ -278,24 +360,27 @@ export class rngdle extends plugin {
     const result = composeResult(number)
     const user = recordRoll(uid, name, result)
     const daily = db.daily[day]
+    const remaining = limit - (user.todayRolls || 0)
     const img = await renderResult(result, user, {
       flavor: pickFlavor(result.tier, number),
-      countdown: formatCountdown(msUntilMidnight()),
+      countdown: remaining > 0 ? '' : formatCountdown(msUntilMidnight()),
+      remaining,
+      dailyRolls: limit,
       todayCount: daily ? daily.count : 0,
     })
     if (!img) {
-      await this.e.reply(`🎲 你掷出了 ${number}！+${fmtNum(result.totalScore)} EP（${result.earnedCount} 枚徽章）\n（图片渲染失败）`)
+      await this.replyWithAt(`🎲 你掷出了 ${number}！+${fmtNum(result.totalScore)} EP（${result.earnedCount} 枚徽章）\n（图片渲染失败）`)
       return true
     }
     const btn = buildButtons()
     if (btn) {
       try {
-        await this.e.reply([img, btn])
+        await this.replyWithAt([img, btn])
       } catch {
-        await this.e.reply(img)
+        await this.replyWithAt(img)
       }
     } else {
-      await this.e.reply(img)
+      await this.replyWithAt(img)
     }
     return true
   }
@@ -304,12 +389,12 @@ export class rngdle extends plugin {
     const number = Math.max(0, Math.min(MAX_ROLL, parseInt(this.e.msg.match(/\d{1,7}$/)[0], 10)))
     const result = composeResult(number)
     const uid = this.e.user_id
-    const name = this.e.sender?.card || this.e.sender?.nickname || ''
+    const name = await this.resolveName(uid)
     const img = await renderResult(result, getUser(uid, name), {
       flavor: pickFlavor(result.tier, number),
       isReroll: true,
     })
-    await this.e.reply(img || `🎲 试掷 ${number}：${fmtNum(result.totalScore)} EP（${result.earnedCount} 枚徽章）`)
+    await this.replyWithAt(img || `🎲 试掷 ${number}：${fmtNum(result.totalScore)} EP（${result.earnedCount} 枚徽章）`)
     return true
   }
 
@@ -317,6 +402,7 @@ export class rngdle extends plugin {
     const img = await renderTpl('help.html', {
       _plugin: 'RNGdle',
       maxRoll: fmtNum(MAX_ROLL),
+      dailyRolls: dailyRollLimit(),
     })
     await this.e.reply(img || 'RNGdle 帮助图渲染失败')
     return true
@@ -324,12 +410,19 @@ export class rngdle extends plugin {
 
   async stats () {
     const uid = this.e.user_id
-    const name = this.e.sender?.card || this.e.sender?.nickname || ''
     const u = db.users[uid]
     if (!u || !u.rolls) {
-      await this.e.reply('你还没有掷过数～发送 #RNGdle 开始今天的掷数！')
+      await this.replyWithAt('你还没有掷过数～发送 #RNGdle 开始今天的掷数！')
       return true
     }
+    if (!u.name) {
+      const resolved = await this.resolveName(uid)
+      if (resolved) {
+        u.name = getUser(uid, resolved).name
+        saveDb()
+      }
+    }
+    if (ensureWorst(u)) saveDb()
     const collected = Object.keys(u.badges).length
     const last = u.lastNumber != null ? composeResult(u.lastNumber) : null
     // 拥有次数最多的徽章
@@ -356,6 +449,7 @@ export class rngdle extends plugin {
       rolls: u.rolls,
       lifetimeEP: fmtNum(u.lifetimeEP),
       best: u.best ? { number: u.best.number, ep: fmtNum(u.best.ep), date: u.best.date } : null,
+      worst: u.worst ? { number: u.worst.number, ep: fmtNum(u.worst.ep), date: u.worst.date } : null,
       last: last
         ? {
             number: last.number,
@@ -371,7 +465,7 @@ export class rngdle extends plugin {
       collectedPercent: Math.round((collected / BADGES.length) * 100),
       topBadges,
     })
-    await this.e.reply(img || '统计图渲染失败')
+    await this.replyWithAt(img || '统计图渲染失败')
     return true
   }
 
@@ -381,13 +475,32 @@ export class rngdle extends plugin {
     const daily = db.daily[todayKey()]
     const limit = Math.max(1, Math.min(50, parseInt(getConfig().rankLimit) || 10))
     const players = Object.entries(daily?.players || {})
-      .map(([uid, p]) => ({ uid, name: p.name || uid, number: p.number ?? '-', ep: p.ep || 0 }))
+      .map(([uid, p]) => ({ uid, name: p.name || '', number: p.number ?? '-', ep: p.ep || 0 }))
       .sort((a, b) => b.ep - a.ep)
       .slice(0, limit)
+    // 缺名用户（官Bot回调触发等场景）从缓存/API解析昵称并回填，避免榜单显示原始ID
+    let dirty = false
+    for (const p of players) {
+      if (p.name) continue
+      const resolved = await this.resolveName(p.uid)
+      if (resolved) {
+        const name = getUser(p.uid, resolved).name
+        p.name = name
+        if (daily?.players[p.uid]) daily.players[p.uid].name = name
+        if (daily?.best?.uid === p.uid) daily.best.name = name
+        dirty = true
+      } else {
+        p.name = p.uid
+      }
+    }
+    if (dirty) saveDb()
+    const bestName = daily?.best
+      ? (daily.best.name || players.find(p => p.uid === daily.best.uid)?.name || daily.best.uid)
+      : ''
     const img = await renderTpl('daily-rank.html', {
       _plugin: 'RNGdle',
       todayBest: daily?.best
-        ? { name: daily.best.name, number: daily.best.number, ep: fmtNum(daily.best.ep) }
+        ? { name: bestName, number: daily.best.number, ep: fmtNum(daily.best.ep) }
         : null,
       todayTotal: daily?.players ? Object.keys(daily.players).length : 0,
       todayCount: daily ? daily.count : 0,
@@ -408,9 +521,21 @@ export class rngdle extends plugin {
     const limit = Math.max(1, Math.min(50, parseInt(getConfig().rankLimit) || 10))
     const users = Object.entries(db.users)
       .filter(([, u]) => u.rolls > 0)
-      .map(([uid, u]) => ({ uid, name: u.name || uid, ep: u.lifetimeEP, rolls: u.rolls, best: u.best }))
+      .map(([uid, u]) => ({ uid, name: u.name || '', ep: u.lifetimeEP, rolls: u.rolls, best: u.best }))
       .sort((a, b) => b.ep - a.ep)
       .slice(0, limit)
+    let dirty = false
+    for (const u of users) {
+      if (u.name) continue
+      const resolved = await this.resolveName(u.uid)
+      if (resolved) {
+        u.name = getUser(u.uid, resolved).name
+        dirty = true
+      } else {
+        u.name = u.uid
+      }
+    }
+    if (dirty) saveDb()
     const img = await renderTpl('total-rank.html', {
       _plugin: 'RNGdle',
       totalPlayers: Object.keys(db.users).length,
@@ -452,7 +577,7 @@ export class rngdle extends plugin {
       totalBadges: BADGES.length,
       collectedPercent: Math.round((collected / BADGES.length) * 100),
     })
-    await this.e.reply(img || '徽章图鉴渲染失败')
+    await this.replyWithAt(img || '徽章图鉴渲染失败')
     return true
   }
 }
